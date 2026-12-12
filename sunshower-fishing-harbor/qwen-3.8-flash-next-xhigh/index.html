@@ -1,0 +1,1574 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>太阳雨中的小渔港堤岸</title>
+<style>
+  html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#eaf3f4;}
+  canvas{display:block;width:100%;height:100%;}
+</style>
+<script type="importmap">
+{
+  "imports": {
+    "three": "./vendor/three.module.min.js",
+    "three/addons/": "./vendor/addons/"
+  }
+}
+</script>
+</head>
+<body>
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/OrbitControls.js';
+
+import { buildBase }      from './src/base.js';
+import { buildWater }     from './src/water.js';
+import { buildBoats }     from './src/boats.js';
+import { buildQuayProps } from './src/quay_props.js';
+import { buildBuildings } from './src/buildings.js';
+import { buildSkyLife }   from './src/sky_life.js';
+
+/* ======================================================================
+   调色板 —— 海玻璃青 / 浅水蓝绿 / 湿润灰白水泥 + 明黄黑警示条 / 橙红缆绳 / 暖金
+   ====================================================================== */
+const PAL = {
+  skyZenith:   0xbcdfe6,
+  skyHorizon:  0xe9f4f2,
+  seaHaze:     0xcfe4e4,
+  sunTint:     0xfff0cf,
+
+  concrete:        0xc9ccca,
+  concreteLight:   0xd6d9d6,
+  concreteDark:    0xa9aeae,
+  concreteWet:     0x9ba3a6,
+  concreteDeep:    0x78858a,
+  concreteBed:     0x63747a,
+  plaster:         0xd2d6d2,
+  stucco:          0xbfc4c1,
+
+  seaNear:    0x9ad9cf,
+  seaMid:     0x46a7b4,
+  seaDeep:    0x237f96,
+  seaAbyss:   0x155f78,
+  seaFoam:    0xf4fbf9,
+  seaGlass:   0x9fd6cf,
+
+  hullWhite:  0xf4f7f5,
+  hullShade:  0xdde4e5,
+  hullStripe: 0x2f5f74,
+  cabinWhite: 0xeef2f1,
+  woodWarm:   0xb98f5f,
+  woodDark:   0x7d5f3c,
+  woodGrey:   0xa89b8b,
+
+  ironDark:   0x3b4449,
+  ironMid:    0x59666c,
+  rust:       0x9a6339,
+  rustDeep:   0x6f4426,
+  brass:      0xc9a24a,
+
+  safetyYellow: 0xf3c420,
+  safetyBlack:  0x24282b,
+  ropeOrange:   0xd9682f,
+  ropeDark:     0xa2481f,
+  ropeWet:      0x8c4526,
+
+  lifeRingOrange: 0xe8683a,
+  lifeRingWhite:  0xf6f4ee,
+
+  red:       0xc9463c,
+  redBright: 0xe0574a,
+  greenLeaf: 0x5f9160,
+  greenDark: 0x3f6a49,
+  greenLite: 0x83ac6e,
+  roofTile:  0x8a6f66,
+  roofTileDark: 0x6b5149,
+
+  crateBlue:   0x3f6f9c,
+  crateBlueLt: 0x6390b8,
+  crateWhite:  0xe4e9e7,
+  crateGrey:   0xc0c7c6,
+
+  rain:      0xfff4d8,
+  goldFlash: 0xffd980,
+  curtain:   0xe8dcc2,
+  glassWarm: 0x9fb9bd,
+
+  barnacle: 0xbdb6a8,
+  oyster:   0x9c9688,
+  kelp:     0x3f7a52,
+  kelpLite: 0x6fa06a,
+};
+
+/* 场景布局：正方形底座，码头呈 L 形环抱港湾水域
+   前景堤岸带（z <= quayInnerZ，全宽）+ 左侧岸臂（x <= quayInnerX）
+   水域位于远侧 x0..x1 / z0..z1，山坡占据底座远端一角 */
+const LAYOUT = {
+  half:        6.4,
+  baseBottom: -3.4,
+  quayTop:     2.0,
+  waterTop:    1.5,
+  bedTop:     -1.2,
+  quayInnerZ: -2.0,
+  quayInnerX: -2.0,
+  water: { x0: -2.0, x1: 6.4, z0: -2.0, z1: 6.4 },
+  hill:  { x0: -6.4, x1: -2.0, z0: 2.6, z1: 6.4 },
+  breakwater: { z: 5.85, x0: 1.1, x1: 5.5 },
+  // 码头另一侧岸臂上的黑色铸铁系船柱（沿 x = quayInnerX 排列）
+  bollards: [
+    { x: -2.32, z: -0.9 }, { x: -2.32, z: 0.15 }, { x: -2.32, z: 1.20 },
+    { x: -2.32, z: 2.25 }, { x: -2.32, z: 3.30 }, { x: -2.32, z: 4.35 },
+  ],
+  // 前景堤岸边缘的系船柱（沿 z = quayInnerZ 排列）
+  bollardsFront: [
+    { x: -0.9, z: -2.32 }, { x: 0.6, z: -2.32 }, { x: 2.1, z: -2.32 },
+  ],
+};
+
+/* ======================================================================
+   渲染器 / 相机 / 控制器
+   ====================================================================== */
+THREE.ColorManagement.enabled = true;
+
+const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false, powerPreference: 'high-performance' });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+renderer.toneMapping = THREE.NoToneMapping;
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(PAL.skyHorizon);
+
+const camera = new THREE.PerspectiveCamera(34, window.innerWidth / window.innerHeight, 0.2, 400);
+camera.position.set(13.4, 8.6, -13.2);
+
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.target.set(0.6, 1.55, 2.2);
+controls.enableDamping = true;
+controls.dampingFactor = 0.075;
+controls.enablePan = true;
+controls.panSpeed = 0.6;
+controls.rotateSpeed = 0.62;
+controls.zoomSpeed = 0.75;
+controls.minDistance = 8.5;
+controls.maxDistance = 46;
+controls.minPolarAngle = 0.16;
+controls.maxPolarAngle = 1.47;
+controls.autoRotate = false;
+controls.update();
+
+/* ======================================================================
+   光照 —— 明亮高调、低对比
+   ====================================================================== */
+const SUN_DIR = new THREE.Vector3(0.52, 0.74, 0.44).normalize();
+
+const hemi = new THREE.HemisphereLight(0xe3f1f4, 0x93a4a8, 1.34);
+scene.add(hemi);
+
+const sun = new THREE.DirectionalLight(0xfff4de, 1.58);
+sun.position.copy(SUN_DIR).multiplyScalar(26);
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048);
+sun.shadow.camera.left = -11; sun.shadow.camera.right = 11;
+sun.shadow.camera.top = 11;   sun.shadow.camera.bottom = -11;
+sun.shadow.camera.near = 4;   sun.shadow.camera.far = 60;
+sun.shadow.bias = -0.0009;
+sun.shadow.normalBias = 0.028;
+sun.shadow.radius = 2.4;
+scene.add(sun);
+scene.add(sun.target);
+
+const fill = new THREE.DirectionalLight(0xbfe0e6, 0.34);
+fill.position.set(-11, 7.5, -12);
+scene.add(fill);
+
+const goldKey = new THREE.PointLight(0xffd98a, 0.0, 17, 1.6);
+goldKey.position.set(2.6, 3.4, -2.2);
+scene.add(goldKey);
+
+/* ======================================================================
+   程序化贴图
+   ====================================================================== */
+function makeCanvas(size) { const c = document.createElement('canvas'); c.width = c.height = size; return c; }
+
+function texNoise(size, count, minR, maxR, alpha, grayLo, grayHi) {
+  const c = makeCanvas(size), g = c.getContext('2d');
+  g.fillStyle = `rgb(${grayLo},${grayLo},${grayLo})`; g.fillRect(0, 0, size, size);
+  for (let i = 0; i < count; i++) {
+    const r = minR + Math.random() * (maxR - minR);
+    const v = Math.floor(grayLo + Math.random() * (grayHi - grayLo));
+    g.fillStyle = `rgba(${v},${v},${v},${alpha})`;
+    g.beginPath(); g.arc(Math.random() * size, Math.random() * size, r, 0, Math.PI * 2); g.fill();
+  }
+  const t = new THREE.CanvasTexture(c);
+  t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  t.colorSpace = THREE.NoColorSpace;
+  return t;
+}
+
+function texRadial(size, inner, outer, power) {
+  const c = makeCanvas(size), g = c.getContext('2d');
+  const img = g.createImageData(size, size);
+  for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) {
+    const dx = (x / (size - 1)) * 2 - 1, dy = (y / (size - 1)) * 2 - 1;
+    const d = Math.min(1, Math.hypot(dx, dy));
+    let a = 1 - Math.pow(d, power);
+    a = Math.max(0, a);
+    const i = (y * size + x) * 4;
+    img.data[i] = 255; img.data[i + 1] = 255; img.data[i + 2] = 255;
+    img.data[i + 3] = Math.floor(a * 255);
+  }
+  g.putImageData(img, 0, 0);
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = THREE.NoColorSpace;
+  return t;
+}
+
+function texCloud(size) {
+  const c = makeCanvas(size), g = c.getContext('2d');
+  g.fillStyle = '#000'; g.fillRect(0, 0, size, size);
+  for (let i = 0; i < 260; i++) {
+    const x = Math.random() * size, y = Math.random() * size;
+    const r = 18 + Math.random() * 76;
+    const grd = g.createRadialGradient(x, y, 0, x, y, r);
+    const a = 0.05 + Math.random() * 0.16;
+    grd.addColorStop(0, `rgba(255,255,255,${a})`);
+    grd.addColorStop(1, 'rgba(255,255,255,0)');
+    g.fillStyle = grd; g.beginPath(); g.arc(x, y, r, 0, Math.PI * 2); g.fill();
+  }
+  const t = new THREE.CanvasTexture(c);
+  t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  t.colorSpace = THREE.NoColorSpace;
+  return t;
+}
+
+function texCaustic(size) {
+  const c = makeCanvas(size), g = c.getContext('2d');
+  g.fillStyle = '#000'; g.fillRect(0, 0, size, size);
+  g.lineCap = 'round';
+  for (let i = 0; i < 90; i++) {
+    g.strokeStyle = `rgba(255,255,255,${0.05 + Math.random() * 0.13})`;
+    g.lineWidth = 1.2 + Math.random() * 4.5;
+    g.beginPath();
+    let x = Math.random() * size, y = Math.random() * size;
+    g.moveTo(x, y);
+    const seg = 3 + (Math.random() * 4 | 0);
+    for (let k = 0; k < seg; k++) {
+      const nx = x + (Math.random() - 0.5) * 90, ny = y + (Math.random() - 0.5) * 90;
+      const cx = (x + nx) / 2 + (Math.random() - 0.5) * 46, cy = (y + ny) / 2 + (Math.random() - 0.5) * 46;
+      g.quadraticCurveTo(cx, cy, nx, ny); x = nx; y = ny;
+    }
+    g.stroke();
+  }
+  const t = new THREE.CanvasTexture(c);
+  t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  t.colorSpace = THREE.NoColorSpace;
+  return t;
+}
+
+function texFoam(size) {
+  const c = makeCanvas(size), g = c.getContext('2d');
+  g.clearRect(0, 0, size, size);
+  // 稀疏的白色浪沫斑块（四角也画一份以便无缝拼接）
+  const blobs = [];
+  for (let i = 0; i < 26; i++) {
+    blobs.push([Math.random() * size, Math.random() * size, 3 + Math.random() * 11]);
+  }
+  const paint = (x, y, r) => {
+    const grd = g.createRadialGradient(x, y, 0, x, y, r);
+    grd.addColorStop(0, 'rgba(255,255,255,0.50)');
+    grd.addColorStop(0.5, 'rgba(238,250,248,0.20)');
+    grd.addColorStop(1, 'rgba(238,250,248,0)');
+    g.fillStyle = grd; g.beginPath(); g.arc(x, y, r, 0, Math.PI * 2); g.fill();
+  };
+  blobs.forEach(([x, y, r]) => {
+    paint(x, y, r);
+    paint(x - size, y, r); paint(x + size, y, r);
+    paint(x, y - size, r); paint(x, y + size, r);
+  });
+  const t = new THREE.CanvasTexture(c);
+  t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  t.colorSpace = THREE.NoColorSpace;
+  return t;
+}
+
+function texGrain(size) {
+  const c = makeCanvas(size), g = c.getContext('2d');
+  const img = g.createImageData(size, size);
+  for (let i = 0; i < size * size; i++) {
+    const v = 190 + Math.random() * 65;
+    img.data[i * 4] = img.data[i * 4 + 1] = img.data[i * 4 + 2] = v;
+    img.data[i * 4 + 3] = 255;
+  }
+  g.putImageData(img, 0, 0);
+  const t = new THREE.CanvasTexture(c);
+  t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  t.colorSpace = THREE.NoColorSpace;
+  return t;
+}
+
+const TEX = {
+  noise:   texNoise(256, 900, 1, 6, 0.30, 120, 250),
+  speckle: texNoise(128, 420, 1, 3, 0.45, 90, 255),
+  cloud:   texCloud(256),
+  caustic: texCaustic(256),
+  foam:    texFoam(128),
+  radial:  texRadial(128, 0, 1, 1.6),
+  ring:    texRadial(128, 0, 1, 3.2),
+  grain:   texGrain(128),
+};
+
+/* ======================================================================
+   材质注册表：toony（三渲二）/ rigid（带轮廓）/ water（水体）/ volume / fog / cloud
+   ====================================================================== */
+const NOISE_CHUNK = `
+float tnoise31(vec3 p){
+  vec3 pi = floor(p), pf = fract(p);
+  pf = pf * pf * (3.0 - 2.0 * pf);
+  float n000 = fract(sin(dot(pi, vec3(127.1, 311.7, 74.7))) * 43758.5453);
+  float n100 = fract(sin(dot(pi + vec3(1.0, 0.0, 0.0), vec3(127.1, 311.7, 74.7))) * 43758.5453);
+  float n010 = fract(sin(dot(pi + vec3(0.0, 1.0, 0.0), vec3(127.1, 311.7, 74.7))) * 43758.5453);
+  float n110 = fract(sin(dot(pi + vec3(1.0, 1.0, 0.0), vec3(127.1, 311.7, 74.7))) * 43758.5453);
+  float n001 = fract(sin(dot(pi + vec3(0.0, 0.0, 1.0), vec3(127.1, 311.7, 74.7))) * 43758.5453);
+  float n101 = fract(sin(dot(pi + vec3(1.0, 0.0, 1.0), vec3(127.1, 311.7, 74.7))) * 43758.5453);
+  float n011 = fract(sin(dot(pi + vec3(0.0, 1.0, 1.0), vec3(127.1, 311.7, 74.7))) * 43758.5453);
+  float n111 = fract(sin(dot(pi + vec3(1.0, 1.0, 1.0), vec3(127.1, 311.7, 74.7))) * 43758.5453);
+  float a = mix(mix(mix(n000, n100, pf.x), mix(n010, n110, pf.x), pf.y), mix(mix(n001, n101, pf.x), mix(n011, n111, pf.x), pf.y), pf.z);
+  return a;
+}
+`;
+
+const materialRegistry = new Map();
+const materialGroups = { toony: [], rigid: [], water: [], volume: [], fog: [], cloud: [] };
+const sharedTimeUniform = { value: 0 };
+const sharedLightMod    = { value: 1 };
+
+/* 三渲二分级渐变图：5 档硬阶，保持高调低对比 */
+const TOON_RAMP = (() => {
+  const steps = new Uint8Array([104, 148, 190, 226, 252]);
+  const t = new THREE.DataTexture(steps, steps.length, 1, THREE.RedFormat);
+  t.minFilter = THREE.NearestFilter;
+  t.magFilter = THREE.NearestFilter;
+  t.generateMipmaps = false;
+  t.needsUpdate = true;
+  return t;
+})();
+
+function registerMaterial(name, def) {
+  if (materialRegistry.has(name)) return materialRegistry.get(name).material;
+  const mat = createMaterial(def);
+  materialRegistry.set(name, { name, kind: def.kind || 'toony', material: mat, def });
+  return mat;
+}
+
+function getMaterial(name) {
+  const rec = materialRegistry.get(name);
+  return rec ? rec.material : null;
+}
+
+/* ======================================================================
+   共享反射画布：船体 / 灯柱 / 灯塔 / 消波块 的色块化倒影源
+   各模块注册 painter，隔帧写入，供水面、水洼共用
+   ====================================================================== */
+const REFLECT_SIZE = 384;
+const reflectCanvas = document.createElement('canvas');
+reflectCanvas.width = reflectCanvas.height = REFLECT_SIZE;
+const reflectCtx2D = reflectCanvas.getContext('2d', { willReadFrequently: true });
+reflectCtx2D.fillStyle = '#2b6f7c';
+reflectCtx2D.fillRect(0, 0, REFLECT_SIZE, REFLECT_SIZE);
+const reflectionTexture = new THREE.CanvasTexture(reflectCanvas);
+reflectionTexture.flipY = false;   // 画布 y 直接对应世界 +z，避免倒影镜像
+reflectionTexture.colorSpace = THREE.SRGBColorSpace;
+reflectionTexture.needsUpdate = true;
+
+const reflectionPainters = [];
+let reflectFrame = 0;
+let reflectionImageData = null;
+
+/* 水面色块碎化：将画布按小格打碎并平涂，得到边缘利落的 posterized 倒影 */
+function posterizeReflection() {
+  const S = REFLECT_SIZE, cell = 12;
+  if (!reflectionImageData) reflectionImageData = reflectCtx2D.createImageData(S, S);
+  const src = reflectCtx2D.getImageData(0, 0, S, S);
+  const sd = src.data, img = reflectionImageData, d = img.data;
+  for (let cy = 0; cy < S; cy += cell) {
+    for (let cx = 0; cx < S; cx += cell) {
+      let r = 0, gg = 0, b = 0, n = 0;
+      for (let y = 0; y < cell; y += 4) {
+        for (let x = 0; x < cell; x += 4) {
+          const i = ((cy + y) * S + (cx + x)) * 4;
+          r += sd[i]; gg += sd[i + 1]; b += sd[i + 2]; n++;
+        }
+      }
+      r = Math.round((r / n) / 34) * 34;
+      gg = Math.round((gg / n) / 34) * 34;
+      b = Math.round((b / n) / 34) * 34;
+      for (let y = 0; y < cell; y++) {
+        for (let x = 0; x < cell; x++) {
+          const i = ((cy + y) * S + (cx + x)) * 4;
+          d[i] = r; d[i + 1] = gg; d[i + 2] = b; d[i + 3] = 255;
+        }
+      }
+    }
+  }
+  reflectCtx2D.putImageData(img, 0, 0);
+}
+
+function paintReflections(t) {
+  reflectFrame++;
+  if (reflectFrame % 2 !== 0) return;
+  const S = REFLECT_SIZE;
+  reflectCtx2D.fillStyle = 'rgba(43,111,124,0.55)';
+  reflectCtx2D.fillRect(0, 0, S, S);
+  for (const fn of reflectionPainters) {
+    try { fn(reflectCtx2D, S, t); } catch (e) { /* 单个 painter 失败不影响其余 */ }
+  }
+  if (reflectFrame % 4 === 0) posterizeReflection();
+  reflectionTexture.needsUpdate = true;
+}
+
+function createMaterial(def) {
+  const kind = def.kind || 'toony';
+  let mat;
+  if (kind === 'toony') {
+    mat = new THREE.MeshToonMaterial({
+      color: def.color,
+      map: def.map || null,
+      side: def.side || THREE.FrontSide,
+      transparent: !!def.transparent,
+      opacity: def.opacity === undefined ? 1 : def.opacity,
+      depthWrite: def.depthWrite === undefined ? true : def.depthWrite,
+      alphaMap: def.alphaMap || null,
+    });
+    mat.gradientMap = def.soft ? null : TOON_RAMP;
+    if (def.emissive !== undefined) {
+      mat.emissive = new THREE.Color(def.emissive);
+      mat.emissiveIntensity = def.emissiveIntensity === undefined ? 1 : def.emissiveIntensity;
+    }
+    if (def.grain) {
+      mat.onBeforeCompile = (sh) => {
+        sh.uniforms.uGrainMap = { value: TEX.grain };
+        sh.uniforms.uGrainScale = { value: def.grainScale || 6.0 };
+        sh.uniforms.uGrainAmt = { value: def.grainAmt === undefined ? 0.14 : def.grainAmt };
+        sh.fragmentShader = 'uniform sampler2D uGrainMap;\nuniform float uGrainScale;\nuniform float uGrainAmt;\n' + sh.fragmentShader;
+        sh.fragmentShader = sh.fragmentShader.replace(
+          '#include <dithering_fragment>',
+          '#include <dithering_fragment>\n  float grainV = texture2D(uGrainMap, vViewPosition.xy * 0.001 * uGrainScale).r;\n  diffuseColor.rgb *= (1.0 - uGrainAmt) + grainV * uGrainAmt * 2.0;'
+        );
+      };
+      mat.customProgramCacheKey = () => 'grain' + (def.grainScale || 6) + '_' + (def.grainAmt === undefined ? 0.14 : def.grainAmt);
+    }
+    materialGroups.toony.push(mat);
+  } else if (kind === 'rigid') {
+    mat = new THREE.MeshStandardMaterial({
+      color: def.color,
+      roughness: def.roughness === undefined ? 0.75 : def.roughness,
+      metalness: def.metalness === undefined ? 0.18 : def.metalness,
+      transparent: !!def.transparent,
+      opacity: def.opacity === undefined ? 1 : def.opacity,
+      side: def.side || THREE.FrontSide,
+      map: def.map || null,
+      depthWrite: def.depthWrite === undefined ? true : def.depthWrite,
+    });
+    if (def.emissive !== undefined) {
+      mat.emissive = new THREE.Color(def.emissive);
+      mat.emissiveIntensity = def.emissiveIntensity === undefined ? 1 : def.emissiveIntensity;
+    }
+    const edgeW = def.edgeWidth === undefined ? 0.015 : def.edgeWidth;
+    const edgeT = def.edgeTint === undefined ? 0x1c272b : def.edgeTint;
+    const edgeAmt = def.edgeAmount === undefined ? 1 : def.edgeAmount;
+    mat.onBeforeCompile = (sh) => {
+      sh.uniforms.uEdgeWidth = { value: edgeW };
+      sh.uniforms.uEdgeTint = { value: new THREE.Color(edgeT) };
+      sh.uniforms.uEdgeAmount = { value: edgeAmt };
+      sh.vertexShader = 'varying vec3 vNrmView;\n' + sh.vertexShader;
+      sh.vertexShader = sh.vertexShader.replace('#include <beginnormal_vertex>',
+        '#include <beginnormal_vertex>\n  vNrmView = normalMatrix * objectNormal;');
+      sh.fragmentShader = 'varying vec3 vNrmView;\nuniform float uEdgeWidth;\nuniform vec3 uEdgeTint;\nuniform float uEdgeAmount;\n' + sh.fragmentShader;
+      sh.fragmentShader = sh.fragmentShader.replace('#include <dithering_fragment>',
+        '#include <dithering_fragment>\n  float edgeF = 1.0 - abs(dot(normalize(vNrmView), normalize(vViewPosition)));\n  float edgeM = smoothstep(1.0 - uEdgeWidth, 1.0, edgeF) * uEdgeAmount;\n  gl_FragColor.rgb = mix(gl_FragColor.rgb, uEdgeTint, clamp(edgeM, 0.0, 1.0));'
+      );
+    };
+    mat.customProgramCacheKey = () => 'rigid' + edgeW + '_' + edgeT + '_' + edgeAmt;
+    materialGroups.rigid.push(mat);
+  } else if (kind === 'water') {
+    mat = new THREE.ShaderMaterial({
+      uniforms: {
+        uTime: sharedTimeUniform,
+        uLightMod: sharedLightMod,
+        uColA: { value: new THREE.Color(def.colA) },
+        uColB: { value: new THREE.Color(def.colB) },
+        uColC: { value: new THREE.Color(def.colC) },
+        uColD: { value: new THREE.Color(def.colD) },
+        uFoamMap: { value: TEX.foam },
+        uCausticMap: { value: TEX.caustic },
+        uReflectMap: { value: reflectionTexture },
+        uReflectScale: { value: def.reflectScale === undefined ? 1 : def.reflectScale },
+        uWaterX0: { value: def.waterX0 === undefined ? -6.4 : def.waterX0 },
+        uWaterX1: { value: def.waterX1 === undefined ? 6.4 : def.waterX1 },
+        uWaterZ0: { value: def.waterZ0 === undefined ? -6.4 : def.waterZ0 },
+        uWaterZ1: { value: def.waterZ1 === undefined ? 6.4 : def.waterZ1 },
+        uWaveAmp: { value: def.waveAmp === undefined ? 0.055 : def.waveAmp },
+        uPoster: { value: def.poster === undefined ? 5.0 : def.poster },
+        uOpacity: { value: def.opacity === undefined ? 1 : def.opacity },
+        uSparkle: { value: def.sparkle === undefined ? 1 : def.sparkle },
+        uScale: { value: def.scale === undefined ? 1 : def.scale },
+      },
+      transparent: def.transparent !== false,
+      depthWrite: def.depthWrite === false ? false : true,
+      side: def.side || THREE.DoubleSide,
+      vertexShader: `
+        uniform float uTime; uniform float uWaveAmp; uniform float uScale;
+        varying vec3 vWPos; varying vec3 vNormalW; varying float vWave;
+        ${NOISE_CHUNK}
+        void main(){
+          vec3 pp = position;
+          vec3 wp = (modelMatrix * vec4(pp, 1.0)).xyz;
+          float s = uScale;
+          float w1 = sin((wp.x * 1.25 + wp.z * 0.85) * s + uTime * 1.15);
+          float w2 = sin((wp.x * 0.62 - wp.z * 1.72) * s - uTime * 0.83);
+          float w3 = sin((wp.x * 2.95 + wp.z * 2.35) * s + uTime * 2.25);
+          float n  = tnoise31(vec3(wp.xz * 0.55 * s, uTime * 0.21)) - 0.5;
+          float h  = (w1 * 0.55 + w2 * 0.42 + w3 * 0.26 + n * 0.75) * uWaveAmp;
+          float dhdx = (cos((wp.x * 1.25 + wp.z * 0.85) * s + uTime * 1.15) * 1.25 * 0.55
+                      - cos((wp.x * 0.62 - wp.z * 1.72) * s - uTime * 0.83) * 0.62 * 0.42
+                      + cos((wp.x * 2.95 + wp.z * 2.35) * s + uTime * 2.25) * 2.95 * 0.26) * uWaveAmp * s;
+          float dhdz = (cos((wp.x * 1.25 + wp.z * 0.85) * s + uTime * 1.15) * 0.85 * 0.55
+                      + cos((wp.x * 0.62 - wp.z * 1.72) * s - uTime * 0.83) * 1.72 * 0.42
+                      + cos((wp.x * 2.95 + wp.z * 2.35) * s + uTime * 2.25) * 2.35 * 0.26) * uWaveAmp * s;
+          pp.y += h;
+          vec4 wpw = modelMatrix * vec4(pp, 1.0);
+          vWPos = wpw.xyz;
+          vNormalW = normalize(vec3(-dhdx, 1.0, -dhdz));
+          vWave = h;
+          gl_Position = projectionMatrix * viewMatrix * wpw;
+        }`,
+      fragmentShader: `
+        uniform float uTime; uniform float uLightMod; uniform float uPoster; uniform float uOpacity;
+        uniform float uSparkle; uniform float uScale;
+        uniform vec3 uColA; uniform vec3 uColB; uniform vec3 uColC; uniform vec3 uColD;
+        uniform sampler2D uFoamMap; uniform sampler2D uCausticMap; uniform sampler2D uReflectMap; uniform float uReflectScale;
+        uniform float uWaterX0; uniform float uWaterX1; uniform float uWaterZ0; uniform float uWaterZ1;
+        varying vec3 vWPos; varying vec3 vNormalW; varying float vWave;
+        ${NOISE_CHUNK}
+        void main(){
+          vec3 N = normalize(vNormalW);
+          vec3 V = normalize(cameraPosition - vWPos);
+          vec3 L = normalize(vec3(0.52, 0.74, 0.44));
+          float ndv = clamp(dot(N, V), 0.0, 1.0);
+          float fres = pow(1.0 - ndv, 2.1);
+          float ndl = clamp(dot(N, L), 0.0, 1.0);
+
+          /* 色块化水深：噪声居中，避免整体偏向最深色（保持高调通透） */
+          float depthField = vWave * 5.6
+            + (tnoise31(vec3(vWPos.xz * 0.42 * uScale, 0.0)) - 0.5) * 1.95
+            + (tnoise31(vec3(vWPos.xz * 1.35 * uScale, 3.7)) - 0.5) * 0.95
+            + sin(vWPos.z * 0.55 * uScale) * 0.45;
+          float band = floor(depthField * uPoster + 0.5) / uPoster;
+          float k = clamp(band * 0.44 + 0.54, 0.0, 1.0);
+
+          vec3 col = mix(uColA, uColB, smoothstep(0.05, 0.42, k));
+          col = mix(col, uColC, smoothstep(0.40, 0.74, k));
+          col = mix(col, uColD, smoothstep(0.72, 1.0, k));
+
+          /* 色块化倒影：随波变形的 UV 采样，边缘利落的青绿/深蓝/白碎块 */
+          vec2 ruv = vWPos.xz / 14.4 + 0.5;
+          float wob = vWave * 2.4 + tnoise31(vec3(vWPos.xz * 0.9 * uScale, uTime * 0.35)) * 0.35 - 0.17;
+          ruv += vec2(wob * 0.055, wob * 0.030);
+          vec3 refl = texture2D(uReflectMap, clamp(ruv, 0.02, 0.98)).rgb;
+          float reflMix = smoothstep(0.20, 0.86, fres) * 0.46 + 0.16;
+          refl = floor(clamp(refl * 1.20, 0.0, 1.0) * 5.0 + 0.5) / 5.0;
+          col = mix(col, refl, reflMix * 0.74);
+
+          /* 平涂光照分区（三渲二） */
+          float lit = floor(clamp(ndl * 1.25 + 0.28, 0.0, 1.0) * 3.0 + 0.5) / 3.0;
+          col *= (0.80 + lit * 0.30);
+
+          /* 白色碎块高光：反射粼光 + 反光带 */
+          vec3 H = normalize(L + V);
+          float spec = pow(max(dot(N, H), 0.0), 90.0);
+          float ca = texture2D(uCausticMap, vWPos.xz * 0.055 * uScale + vec2(uTime * 0.012, uTime * -0.017)).r;
+          float caB = floor(ca * 4.0 + 0.5) / 4.0;
+          float sparkle = caB * smoothstep(0.42, 0.74, fres) * 0.95;
+          float fleck = step(0.962, tnoise31(vec3(vWPos.xz * 6.5 * uScale, floor(uTime * 2.2) * 1.7)));
+          col += vec3(0.97, 0.99, 0.98) * (spec * 0.45 + sparkle * 0.30 + fleck * 0.34) * uSparkle * uLightMod;
+          col += vec3(1.0, 0.93, 0.72) * fres * 0.16 * uLightMod;
+
+          /* 泡沫：仅贴岸一带的碎白块（消波块处的翻涌由独立浪花片负责） */
+          float shoreProx = 1.0 - smoothstep(0.25, 1.85, min(min(vWPos.x - uWaterX0, uWaterX1 - vWPos.x),
+                                                       min(vWPos.z - uWaterZ0, uWaterZ1 - vWPos.z)));
+          float fm = texture2D(uFoamMap, vWPos.xz * 0.16 * uScale + vec2(uTime * 0.008, uTime * 0.005)).r;
+          col = mix(col, vec3(0.94, 0.99, 0.98), clamp(fm * (0.16 + shoreProx * 0.62), 0.0, 0.46));
+
+          gl_FragColor = vec4(col * uLightMod, uOpacity);
+        }`,
+    });
+    materialGroups.water.push(mat);
+  } else if (kind === 'volume') {
+    mat = new THREE.ShaderMaterial({
+      uniforms: {
+        uTime: sharedTimeUniform,
+        uLightMod: sharedLightMod,
+        uColor: { value: new THREE.Color(def.color) },
+        uOpacity: { value: def.opacity === undefined ? 0.34 : def.opacity },
+        uDir: { value: new THREE.Vector3().copy(def.dir || SUN_DIR).normalize() },
+        uSharp: { value: def.sharp === undefined ? 0.55 : def.sharp },
+      },
+      transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+      side: THREE.DoubleSide,
+      vertexShader: `varying vec3 vWPos; varying vec3 vWNormal;
+        void main(){ vec4 wp = modelMatrix * vec4(position,1.0); vWPos = wp.xyz;
+          vWNormal = normalize(mat3(modelMatrix) * normal);
+          gl_Position = projectionMatrix * viewMatrix * wp; }`,
+      fragmentShader: `uniform float uTime; uniform float uLightMod; uniform vec3 uColor; uniform float uOpacity;
+        uniform vec3 uDir; uniform float uSharp;
+        varying vec3 vWPos; varying vec3 vWNormal;
+        ${NOISE_CHUNK}
+        void main(){
+          vec3 N = normalize(vWNormal);
+          vec3 V = normalize(cameraPosition - vWPos);
+          float facing = abs(dot(N, V));
+          float band = exp(-abs(fract(vWPos.y * 1.35 + vWPos.x * 0.18 + uTime * 0.03) - 0.5) * (4.0 + uSharp * 9.0));
+          float streak = exp(-abs(fract(vWPos.x * 0.55 - vWPos.z * 0.42 - uTime * 0.16) - 0.5) * 7.0);
+          float n = tnoise31(vWPos * 0.75 + vec3(0.0, uTime * 0.09, 0.0));
+          float a = (0.42 + band * 0.5 + streak * 0.42) * facing * (0.55 + n * 0.75);
+          a *= uOpacity * uLightMod;
+          gl_FragColor = vec4(uColor * (1.0 + n * 0.35), clamp(a, 0.0, 1.0));
+        }`,
+    });
+    materialGroups.volume.push(mat);
+  } else if (kind === 'fog') {
+    mat = new THREE.ShaderMaterial({
+      uniforms: {
+        uTime: sharedTimeUniform,
+        uColor: { value: new THREE.Color(def.color) },
+        uOpacity: { value: def.opacity === undefined ? 0.3 : def.opacity },
+        uMap: { value: TEX.cloud },
+        uSpeed: { value: def.speed === undefined ? 0.012 : def.speed },
+      },
+      transparent: true, depthWrite: false, side: THREE.DoubleSide,
+      vertexShader: `varying vec2 vUv; varying vec3 vWPos;
+        void main(){ vUv = uv; vec4 wp = modelMatrix * vec4(position,1.0); vWPos = wp.xyz;
+          gl_Position = projectionMatrix * viewMatrix * wp; }`,
+      fragmentShader: `uniform float uTime; uniform vec3 uColor; uniform float uOpacity;
+        uniform sampler2D uMap; uniform float uSpeed;
+        varying vec2 vUv; varying vec3 vWPos;
+        void main(){
+          float a = texture2D(uMap, vUv * 1.4 + vec2(uTime * uSpeed, uTime * uSpeed * 0.35)).r;
+          a += texture2D(uMap, vUv * 0.62 - vec2(uTime * uSpeed * 0.6, 0.0)).r * 0.6;
+          float edge = smoothstep(0.0, 0.22, vUv.x) * smoothstep(1.0, 0.78, vUv.x)
+                     * smoothstep(0.0, 0.30, vUv.y) * smoothstep(1.0, 0.80, vUv.y);
+          gl_FragColor = vec4(uColor, clamp(a * edge * uOpacity, 0.0, 1.0));
+        }`,
+    });
+    materialGroups.fog.push(mat);
+  } else {
+    mat = new THREE.ShaderMaterial({
+      uniforms: { uTime: sharedTimeUniform, uMap: { value: TEX.cloud }, uColor: { value: new THREE.Color(def.color) } },
+      transparent: true, depthWrite: false, side: THREE.DoubleSide,
+      vertexShader: `varying vec2 vUv; void main(){ vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.0); }`,
+      fragmentShader: `uniform sampler2D uMap; uniform vec3 uColor; uniform float uTime; varying vec2 vUv;
+        void main(){ float a = texture2D(uMap, vUv + vec2(uTime * 0.004, 0.0)).r;
+          gl_FragColor = vec4(uColor, clamp(a * 0.85, 0.0, 1.0)); }`,
+    });
+    materialGroups.cloud.push(mat);
+  }
+  return mat;
+}
+
+/* ======================================================================
+   几何工具
+   ====================================================================== */
+function mergePart(target, geo, mat, x, y, z, ry, sx, sy, sz) {
+  const g = geo.clone();
+  if (sx !== undefined && (sx !== 1 || sy !== 1 || sz !== 1)) g.scale(sx || 1, sy || 1, sz || 1);
+  if (ry) g.rotateY(ry);
+  g.translate(x || 0, y || 0, z || 0);
+  const m = new THREE.Mesh(g, mat);
+  m.position.set(0, 0, 0);
+  m.castShadow = true;
+  m.receiveShadow = true;
+  target.add(m);
+  return m;
+}
+
+/* 沿折线生成等宽带状平面（绳索、缆线、渔网边） */
+function ribbonGeometry(points, width, side) {
+  const pos = [], nor = [], uvs = [], idx = [];
+  const up = new THREE.Vector3(0, 1, 0);
+  for (let i = 0; i < points.length; i++) {
+    const p = points[i];
+    const q = points[Math.min(i + 1, points.length - 1)];
+    const o = points[Math.max(i - 1, 0)];
+    const dir = new THREE.Vector3().subVectors(q, o);
+    if (dir.lengthSq() < 1e-8) dir.set(1, 0, 0);
+    dir.normalize();
+    const n = new THREE.Vector3().crossVectors(dir, up);
+    if (n.lengthSq() < 1e-6) n.set(0, 0, 1);
+    n.normalize();
+    const hw = width * 0.5;
+    pos.push(p.x - n.x * hw, p.y - n.y * hw, p.z - n.z * hw);
+    pos.push(p.x + n.x * hw, p.y + n.y * hw, p.z + n.z * hw);
+    nor.push(n.x, n.y, n.z, n.x, n.y, n.z);
+    const v = i / (points.length - 1);
+    uvs.push(0, v, 1, v);
+    if (i < points.length - 1) {
+      const b = i * 2;
+      idx.push(b, b + 1, b + 2, b + 1, b + 3, b + 2);
+    }
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  g.setAttribute('normal', new THREE.Float32BufferAttribute(nor, 3));
+  g.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  g.setIndex(idx);
+  if (side === 'double') {
+    const dup = g.clone();
+    dup.scale(-1, 1, 1);
+    return mergeGeos([g, dup]);
+  }
+  return g;
+}
+
+/* 沿折线的管状几何（缆绳、电线、栏杆、天线） */
+function tubeGeometry(points, radius, segments, radialSegments) {
+  const curve = new THREE.CatmullRomCurve3(points.map(p => new THREE.Vector3(p.x, p.y, p.z)));
+  return new THREE.TubeGeometry(curve, segments || 24, radius, radialSegments || 6, false);
+}
+
+/* 沿折线的方截面杆件（骨架、铁架、渔网架） */
+function beamGeometry(points, w, h) {
+  const pos = [], nor = [], uv = [], idx = [];
+  const A = [], B = [];
+  const up = new THREE.Vector3(0, 1, 0);
+  for (let i = 0; i < points.length; i++) {
+    const p = points[i];
+    const q = points[Math.min(i + 1, points.length - 1)];
+    const o = points[Math.max(i - 1, 0)];
+    const dir = new THREE.Vector3().subVectors(q, o);
+    if (dir.lengthSq() < 1e-9) dir.set(1, 0, 0);
+    dir.normalize();
+    const n = new THREE.Vector3().crossVectors(dir, up);
+    if (n.lengthSq() < 1e-6) n.set(0, 0, 1);
+    n.normalize();
+    const b = new THREE.Vector3().crossVectors(n, dir).normalize();
+    A.push(new THREE.Vector3(p.x + n.x * w / 2 + b.x * h / 2, p.y + n.y * w / 2 + b.y * h / 2, p.z + n.z * w / 2 + b.z * h / 2));
+    B.push(new THREE.Vector3(p.x - n.x * w / 2 - b.x * h / 2, p.y - n.y * w / 2 - b.y * h / 2, p.z - n.z * w / 2 - b.z * h / 2));
+  }
+  for (let i = 0; i < A.length; i++) {
+    pos.push(A[i].x, A[i].y, A[i].z, B[i].x, B[i].y, B[i].z);
+    const n = new THREE.Vector3().crossVectors(
+      new THREE.Vector3().subVectors(B[i], A[i]),
+      new THREE.Vector3().subVectors(points[Math.min(i + 1, points.length - 1)], points[i])
+    );
+    if (n.lengthSq() < 1e-9) n.set(0, 0, 1);
+    n.normalize();
+    nor.push(n.x, n.y, n.z, n.x, n.y, n.z);
+    const v = i / (A.length - 1);
+    uv.push(0, v, 1, v);
+    if (i < A.length - 1) { const k = i * 2; idx.push(k, k + 1, k + 2, k + 1, k + 3, k + 2); }
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  g.setAttribute('normal', new THREE.Float32BufferAttribute(nor, 3));
+  g.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
+  g.setIndex(idx);
+  return g;
+}
+
+/* 带斜纹/条纹的平面（警示条、灯塔环带、遮阳棚条纹） */
+function stripedPlaneGeometry(w, h) { return new THREE.PlaneGeometry(w, h); }
+
+/* 消波块（四角台锥）几何 */
+function tetrapodGeometry(size) {
+  /* 四脚消波块：细长腿 + 腿端球头 + 小中心核，腿之间留出空隙，读得出四脚而不是一团 */
+  const r = size * 0.215, L = size * 1.05, tip = size * 0.19;
+  const dirs = [
+    new THREE.Vector3(0, 1, 0),
+    new THREE.Vector3(0.943, -0.334, 0),
+    new THREE.Vector3(-0.471, -0.334, 0.816),
+    new THREE.Vector3(-0.471, -0.334, -0.816),
+  ];
+  const geos = [];
+  for (const d of dirs) {
+    const q = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 1, 0), d.clone().normalize());
+    const cone = new THREE.CylinderGeometry(r * 0.78, r, L, 7, 1, false);
+    cone.translate(0, L * 0.5, 0);
+    cone.applyQuaternion(q);
+    geos.push(cone);
+    const ball = new THREE.SphereGeometry(tip, 8, 6);
+    ball.translate(0, L, 0);
+    ball.applyQuaternion(q);
+    geos.push(ball);
+  }
+  geos.push(new THREE.IcosahedronGeometry(size * 0.17, 1));
+  return mergeGeos(geos);
+}
+
+function mergeGeos(list) {
+  if (THREE.BufferGeometryUtils && THREE.BufferGeometryUtils.mergeGeometries) {
+    return THREE.BufferGeometryUtils.mergeGeometries(list, false);
+  }
+  // 回退：手工合并非索引几何
+  const parts = list.map(g => g.index ? g.toNonIndexed() : g);
+  let total = 0; parts.forEach(g => total += g.attributes.position.count);
+  const pos = new Float32Array(total * 3), nor = new Float32Array(total * 3), uv = new Float32Array(total * 2);
+  let o = 0;
+  for (const g of parts) {
+    pos.set(g.attributes.position.array, o * 3);
+    if (g.attributes.normal) nor.set(g.attributes.normal.array, o * 3);
+    if (g.attributes.uv) uv.set(g.attributes.uv.array, o * 2);
+    o += g.attributes.position.count;
+  }
+  const out = new THREE.BufferGeometry();
+  out.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  out.setAttribute('normal', new THREE.BufferAttribute(nor, 3));
+  out.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+  return out;
+}
+
+/* ======================================================================
+   共享几何注册表：模块向底座注册可实例化的重复元素
+   ====================================================================== */
+const sharedGeo = {
+  tetrapod: null,      // size
+  bollard:  null,      // 系船柱
+  moorPost: null,      // 带系缆耳的系船柱
+  ring:     null,      // 救生圈
+  tire:     null,      // 护舷轮胎
+  crate:    null,      // 周转筐
+  fishBox:  null,      // 鱼箱
+  buoy:     null,      // 系船浮标
+  gullPerch:null,
+};
+
+/* ======================================================================
+   上下文
+   ====================================================================== */
+const root = new THREE.Group();
+scene.add(root);
+
+const motionList = [];
+const interiorList = [];
+const volumeList = [];
+const emitterList = [];
+const breakerList = [];
+const lodList = [];
+
+let seed = 20260318;
+function rnd() { seed = (seed * 1664525 + 1013904223) % 4294967296; return seed / 4294967296; }
+function rndRange(a, b) { return a + rnd() * (b - a); }
+
+const ctx = {
+  THREE, scene, camera, renderer, controls,
+  palette: PAL, layout: LAYOUT, tex: TEX,
+  sunDir: SUN_DIR,
+  rand: rnd, rnd, rndRange,
+  sharedGeo,
+  bollardSites: LAYOUT.bollards.concat(LAYOUT.bollardsFront),
+  lightMod: sharedLightMod,
+  lightUniform: sharedLightMod,
+  timeUniform: sharedTimeUniform,
+  toonRamp: TOON_RAMP,
+
+  /* 材质注册 / 取用（跨模块共享同一份材质，避免重复着色器程序） */
+  registerMaterial,
+  getMaterial,
+
+  /* 跨模块交接数据：先建好的模块写入，后建好的模块读取 */
+  tetrapodSites: [],
+  boatMasts: [],
+  boatReflections: [],
+  lampReflections: [],
+  gullReflections: [],
+  lighthouseReflection: null,
+  waterHeight: null,
+
+  /* 静态实例化（砌块、藤壶、消波块、鱼箱等重复元素） */
+  instancedStatic(geo, mat, list, opts) {
+    if (!list.length) return null;
+    const im = new THREE.InstancedMesh(geo, mat, list.length);
+    im.castShadow = !(opts && opts.noShadow);
+    im.receiveShadow = true;
+    const m = new THREE.Matrix4(), q = new THREE.Quaternion(), e = new THREE.Euler();
+    list.forEach((it, i) => {
+      e.set(it.rx || 0, it.ry || 0, it.rz || 0); q.setFromEuler(e);
+      m.compose(
+        new THREE.Vector3(it.x, it.y, it.z), q,
+        new THREE.Vector3(it.sx || it.s || 1, it.sy || it.s || 1, it.sz || it.s || 1)
+      );
+      im.setMatrixAt(i, m);
+    });
+    im.instanceMatrix.needsUpdate = true;
+    if (opts && opts.renderOrder !== undefined) im.renderOrder = opts.renderOrder;
+    root.add(im);
+    return im;
+  },
+
+  /* 沿折线的实例化摆动（海草、渔网、风向袋等由顶点着色器驱动） */
+  registerSwayMaterial(name, def) {
+    if (materialRegistry.has(name)) return materialRegistry.get(name).material;
+    const mat = new THREE.ShaderMaterial({
+      uniforms: {
+        uTime: sharedTimeUniform,
+        uLightMod: sharedLightMod,
+        uColorA: { value: new THREE.Color(def.colorA) },
+        uColorB: { value: new THREE.Color(def.colorB === undefined ? def.colorA : def.colorB) },
+        uAmp: { value: def.amp === undefined ? 0.18 : def.amp },
+        uSpeed: { value: def.speed === undefined ? 1.1 : def.speed },
+        uPhase: { value: def.phase === undefined ? 0.6 : def.phase },
+        uOpacity: { value: def.opacity === undefined ? 1 : def.opacity },
+        uTopY: { value: def.topY === undefined ? 1 : def.topY },
+        uMap: { value: def.map || null },
+        uAlphaMap: { value: def.alphaMap || null },
+      },
+      transparent: (def.opacity !== undefined && def.opacity < 1) || !!def.alphaMap,
+      side: def.side || THREE.DoubleSide,
+      depthWrite: def.depthWrite === false ? false : true,
+      vertexShader: `
+        uniform float uTime; uniform float uAmp; uniform float uSpeed; uniform float uPhase; uniform float uTopY;
+        varying float vH; varying vec2 vUv;
+        void main(){
+          vUv = uv;
+          mat4 inst = mat4(1.0);
+          #ifdef USE_INSTANCING
+            inst = instanceMatrix;
+          #endif
+          vec3 iOff = inst[3].xyz;
+          float h = clamp(position.y / uTopY, 0.0, 1.0);
+          h = pow(h, 0.75);
+          vec3 pp = position;
+          float ph = uPhase * ((position.x + iOff.x) * 3.1 + (position.z + iOff.z) * 2.4);
+          pp.x += sin(uTime * uSpeed + ph) * uAmp * h;
+          pp.z += cos(uTime * uSpeed * 0.78 + ph * 1.3) * uAmp * 0.62 * h;
+          vH = h;
+          gl_Position = projectionMatrix * viewMatrix * modelMatrix * inst * vec4(pp, 1.0);
+        }`,
+      fragmentShader: `
+        uniform vec3 uColorA; uniform vec3 uColorB; uniform float uLightMod; uniform float uOpacity;
+        uniform sampler2D uMap; uniform sampler2D uAlphaMap;
+        varying float vH; varying vec2 vUv;
+        void main(){
+          float band = floor(clamp(vH * 2.2 + 0.4, 0.0, 1.0) * 3.0 + 0.5) / 3.0;
+          vec3 col = mix(uColorA, uColorB, band * 0.85);
+          col *= (0.74 + band * 0.42) * uLightMod;
+          #ifdef HASMAP
+            col *= texture2D(uMap, vUv).rgb;
+          #endif
+          #ifdef HASALPHA
+            if (texture2D(uAlphaMap, vUv).r < 0.35) discard;
+          #endif
+          gl_FragColor = vec4(col, uOpacity);
+        }`,
+      defines: Object.assign({}, def.map ? { HASMAP: '' } : {}, def.alphaMap ? { HASALPHA: '' } : {}),
+    });
+    materialGroups.toony.push(mat);
+    materialRegistry.set(name, { name, kind: 'sway', material: mat, def });
+    return mat;
+  },
+
+  registerShellMaterial(name, def) {
+    if (materialRegistry.has(name)) return materialRegistry.get(name).material;
+    const mat = new THREE.ShaderMaterial({
+      uniforms: {
+        uTime: sharedTimeUniform,
+        uLightMod: sharedLightMod,
+        uShallow: { value: new THREE.Color(def.shallow) },
+        uMid: { value: new THREE.Color(def.mid) },
+        uDeep: { value: new THREE.Color(def.deep) },
+        uOpacity: { value: def.opacity === undefined ? 0.58 : def.opacity },
+        uCausticMap: { value: TEX.caustic },
+        uTopY: { value: def.topY },
+        uBottomY: { value: def.bottomY },
+      },
+      transparent: true, depthWrite: false, side: THREE.DoubleSide,
+      vertexShader: `varying vec3 vWPos; varying vec3 vNrmW;
+        void main(){ vec4 wp = modelMatrix * vec4(position, 1.0); vWPos = wp.xyz;
+          vNrmW = normalize(mat3(modelMatrix) * normal);
+          gl_Position = projectionMatrix * viewMatrix * wp; }`,
+      fragmentShader: `
+        uniform float uTime; uniform float uLightMod; uniform float uOpacity; uniform float uTopY; uniform float uBottomY;
+        uniform vec3 uShallow, uMid, uDeep; uniform sampler2D uCausticMap;
+        varying vec3 vWPos; varying vec3 vNrmW;
+        void main(){
+          float k = clamp((uTopY - vWPos.y) / max(uTopY - uBottomY, 0.001), 0.0, 1.0);
+          float band = floor(k * 4.0 + 0.5) / 4.0;
+          vec3 col = mix(uShallow, uMid, smoothstep(0.04, 0.46, band));
+          col = mix(col, uDeep, smoothstep(0.44, 0.92, band));
+          vec3 Ls = normalize(vec3(0.55, 0.30, -0.78));
+          float sunSpec = pow(max(dot(normalize(vNrmW), Ls), 0.0), 26.0);
+          col += vec3(1.0, 0.93, 0.72) * sunSpec * (1.0 - k) * 0.34 * uLightMod;
+          vec3 V = normalize(cameraPosition - vWPos);
+          float fres = pow(1.0 - clamp(dot(normalize(vNrmW), V), 0.0, 1.0), 2.4);
+          float ca = texture2D(uCausticMap, vWPos.xz * 0.09 + vWPos.y * 0.05 + vec2(uTime * 0.02, uTime * -0.014)).r;
+          float caB = floor(ca * 3.0 + 0.5) / 3.0;
+          col += vec3(0.85, 0.97, 0.95) * caB * (1.0 - k) * 0.42;
+          col += vec3(0.92, 0.99, 0.98) * fres * 0.30;
+          float a = uOpacity * (0.72 + fres * 0.55 + (1.0 - k) * 0.22);
+          gl_FragColor = vec4(col * uLightMod, clamp(a, 0.0, 1.0));
+        }`,
+    });
+    materialGroups.water.push(mat);
+    materialRegistry.set(name, { name, kind: 'shell', material: mat, def });
+    return mat;
+  },
+
+  registerPuddleMaterial(name, def) {
+    if (materialRegistry.has(name)) return materialRegistry.get(name).material;
+    const mat = new THREE.ShaderMaterial({
+      uniforms: {
+        uTime: sharedTimeUniform,
+        uLightMod: sharedLightMod,
+        uMap: { value: def.map },
+        uSky: { value: new THREE.Color(def.sky === undefined ? PAL.skyHorizon : def.sky) },
+        uRippleSpeed: { value: def.rippleSpeed === undefined ? 1.4 : def.rippleSpeed },
+        uAmp: { value: def.amp === undefined ? 0.012 : def.amp },
+        uOpacity: { value: def.opacity === undefined ? 0.92 : def.opacity },
+      },
+      transparent: true, depthWrite: false,
+      vertexShader: `varying vec2 vUv; varying vec3 vWPos;
+        void main(){ vUv = uv; vec4 wp = modelMatrix * vec4(position,1.0); vWPos = wp.xyz;
+          gl_Position = projectionMatrix * viewMatrix * wp; }`,
+      fragmentShader: `
+        uniform float uTime; uniform float uLightMod; uniform sampler2D uMap; uniform vec3 uSky; uniform float uAmp;
+        uniform float uRippleSpeed; uniform float uOpacity;
+        varying vec2 vUv; varying vec3 vWPos;
+        void main(){
+          vec2 c = vUv - 0.5;
+          float d = length(c);
+          float w = sin(d * 24.0 - uTime * uRippleSpeed) * uAmp * (1.0 - d * 0.8);
+          w += sin(vWPos.x * 6.0 + uTime * 0.9) * uAmp * 0.5;
+          vec2 puv = vWPos.xz / 14.4 + 0.5 + vec2(w, w * 0.7);
+          vec3 col = texture2D(uMap, clamp(puv, 0.02, 0.98)).rgb;
+          col = mix(vec3(0.53, 0.61, 0.63), col, 0.93);         // 薄水膜：透出湿润混凝土，但倒影占主导
+          col = floor(clamp(col * 1.22, 0.0, 1.0) * 5.0 + 0.5) / 5.0;
+          col = mix(col, vec3(0.44, 0.72, 0.74), 0.085);
+          col = mix(col, uSky, 0.055 + w * 1.2);
+          float edge = smoothstep(0.50, 0.20, d);
+          float rim = smoothstep(0.30, 0.42, d) * (1.0 - smoothstep(0.42, 0.50, d));
+          col += vec3(0.93, 0.99, 0.98) * rim * 0.13;
+          vec3 Lp = normalize(vec3(0.55, 0.30, -0.78)) + normalize(cameraPosition - vWPos);
+          float glint = pow(max(dot(normalize(vec3(0.0, 1.0, 0.0)) + vec3(w * 2.2, 0.0, w * 1.6), Lp), 0.0), 40.0);
+          col += vec3(1.0, 0.94, 0.74) * glint * 0.55 * uLightMod;
+          gl_FragColor = vec4(col * uLightMod, uOpacity * edge * (0.80 + rim * 0.28));
+        }`,
+    });
+    materialGroups.water.push(mat);
+    materialRegistry.set(name, { name, kind: 'puddle', material: mat, def });
+    return mat;
+  },
+
+  /* 程序化 canvas 贴图（中文标牌、锈迹、条纹、仪表屏） */
+  canvasTexture(w, h, draw, opts) {
+    const c = document.createElement('canvas');
+    c.width = w; c.height = h;
+    const g = c.getContext('2d');
+    draw(g, w, h);
+    const t = new THREE.CanvasTexture(c);
+    t.colorSpace = THREE.SRGBColorSpace;
+    t.anisotropy = 4;
+    if (opts && opts.repeat) { t.wrapS = t.wrapT = THREE.RepeatWrapping; t.repeat.set(opts.repeat[0], opts.repeat[1]); }
+    return t;
+  },
+
+  cloneRepeat(t, rx, ry) {
+    const c = t.clone();
+    c.wrapS = c.wrapT = THREE.RepeatWrapping;
+    c.repeat.set(rx, ry);
+    c.needsUpdate = true;
+    return c;
+  },
+
+  group(name) { const g = new THREE.Group(); g.name = name; root.add(g); return g; },
+  add(obj) { root.add(obj); return obj; },
+
+  /* 落水珠源（船舷 / 灯罩 / 伞沿 / 屋檐）：模块在建造时登记 */
+  dripSources: [],
+  addDripSource(x, y, z, interval) {
+    ctx.dripSources.push({ x, y, z, interval: interval || 3.2, next: rnd() * 3.0 });
+  },
+
+  addMotion(obj, fn) { motionList.push({ obj, fn }); return fn; },
+  addInterior(obj) { interiorList.push(obj); return obj; },
+  addVolume(obj) { volumeList.push(obj); return obj; },
+  addEmitter(fn) { emitterList.push(fn); return fn; },
+  addBreaker(fn) { breakerList.push(fn); return fn; },
+  addLOD(obj, fn) { lodList.push({ obj, fn }); return obj; },
+
+  registerShared(key, geo) { sharedGeo[key] = geo; return geo; },
+
+  reflectionTexture,
+  reflectCanvas,
+  registerReflectionPainter(fn) { reflectionPainters.push(fn); return fn; },
+  reflectionUvFor(x, z) {
+    const S = REFLECT_SIZE;
+    return {
+      u: (x + 7.2) / 14.4,
+      v: (z + 7.2) / 14.4,
+      size: S,
+    };
+  },
+
+  /* 舱内 / 仓库天花的水下粼光投影（淡金色摇曳光斑） */
+  causticCeiling(def) {
+    const mat = new THREE.ShaderMaterial({
+      uniforms: {
+        uTime: sharedTimeUniform,
+        uLightMod: sharedLightMod,
+        uMap: { value: TEX.caustic },
+        uColor: { value: new THREE.Color(def.color === undefined ? 0xffe9bd : def.color) },
+        uOpacity: { value: def.opacity === undefined ? 0.5 : def.opacity },
+        uScale: { value: def.scale === undefined ? 0.16 : def.scale },
+      },
+      transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, side: THREE.DoubleSide,
+      vertexShader: `varying vec2 vUv; varying vec3 vWPos;
+        void main(){ vUv = uv; vec4 wp = modelMatrix * vec4(position,1.0); vWPos = wp.xyz;
+          gl_Position = projectionMatrix * viewMatrix * wp; }`,
+      fragmentShader: `
+        uniform float uTime; uniform float uLightMod; uniform sampler2D uMap; uniform vec3 uColor;
+        uniform float uOpacity; uniform float uScale;
+        varying vec2 vUv; varying vec3 vWPos;
+        void main(){
+          vec2 p = vWPos.xz * uScale;
+          float a1 = texture2D(uMap, p + vec2(uTime * 0.022, uTime * -0.017)).r;
+          float a2 = texture2D(uMap, p * 1.7 - vec2(uTime * 0.014, uTime * 0.021)).r;
+          float c = floor((a1 * 0.65 + a2 * 0.55) * 4.0 + 0.5) / 4.0;
+          float flick = 0.72 + 0.28 * sin(uTime * 1.15 + vWPos.x * 1.4 + vWPos.z * 0.9);
+          float a = c * flick * uOpacity * uLightMod;
+          gl_FragColor = vec4(uColor, clamp(a, 0.0, 1.0));
+        }`,
+    });
+    const m = new THREE.Mesh(new THREE.PlaneGeometry(def.w, def.d, 1, 1), mat);
+    m.rotation.x = Math.PI / 2;
+    m.position.set(def.x, def.y, def.z);
+    m.renderOrder = def.renderOrder === undefined ? 6 : def.renderOrder;
+    root.add(m);
+    return m;
+  },
+
+  /* 带轮播动画的实例化：模块提供几何 + 材质 + 位置列表 + 动画函数 */
+  instancedMotion(geo, mat, list, fn) {
+    const im = new THREE.InstancedMesh(geo, mat, list.length);
+    im.castShadow = true; im.receiveShadow = true;
+    const m = new THREE.Matrix4(), q = new THREE.Quaternion(), e = new THREE.Euler();
+    list.forEach((it, i) => {
+      e.set(it.rx || 0, it.ry || 0, it.rz || 0); q.setFromEuler(e);
+      m.compose(new THREE.Vector3(it.x, it.y, it.z), q, new THREE.Vector3(it.s || 1, it.s || 1, it.s || 1));
+      im.setMatrixAt(i, m);
+    });
+    im.instanceMatrix.needsUpdate = true;
+    root.add(im);
+    motionList.push({ obj: im, fn: (o, t, dt) => fn(o, t, dt, list, m, q, e) });
+    return im;
+  },
+
+  mergeGeos, tetrapodGeometry, ribbonGeometry, tubeGeometry, beamGeometry, mergePart,
+  stripedPlaneGeometry,
+};
+
+/* ======================================================================
+   天空穹顶
+   ====================================================================== */
+const skyUniforms = {
+  uTime: sharedTimeUniform,
+  uZenith:  { value: new THREE.Color(PAL.skyZenith) },
+  uHorizon: { value: new THREE.Color(PAL.skyHorizon) },
+  uHaze:    { value: new THREE.Color(PAL.seaHaze) },
+  uSunTint: { value: new THREE.Color(PAL.sunTint) },
+  uSunDir:  { value: SUN_DIR.clone() },
+  uCloud:   { value: TEX.cloud },
+};
+const sky = new THREE.Mesh(
+  new THREE.SphereGeometry(120, 40, 26),
+  new THREE.ShaderMaterial({
+    uniforms: skyUniforms, side: THREE.BackSide, depthWrite: false,
+    vertexShader: `varying vec3 vP; void main(){ vP = position; gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.0); }`,
+    fragmentShader: `
+      uniform float uTime; uniform vec3 uZenith, uHorizon, uHaze, uSunTint, uSunDir; uniform sampler2D uCloud;
+      varying vec3 vP;
+      void main(){
+        vec3 d = normalize(vP);
+        float up = clamp(d.y, 0.0, 1.0);
+        vec3 col = mix(uHorizon, uZenith, pow(up, 0.52));
+        float s = max(dot(d, normalize(uSunDir)), 0.0);
+        col += uSunTint * pow(s, 5.0) * 0.30 + uSunTint * pow(s, 34.0) * 0.26;
+        vec2 cuv = d.xz / max(d.y + 0.34, 0.12) * 0.055 + vec2(uTime * 0.0035, uTime * 0.0012);
+        float c = texture2D(uCloud, cuv).r + texture2D(uCloud, cuv * 2.1 + vec2(uTime * 0.002, 0.0)).r * 0.5;
+        c *= smoothstep(0.015, 0.20, d.y) * smoothstep(0.92, 0.35, d.y);
+        col = mix(col, vec3(1.0, 1.0, 1.01), clamp(c * 0.62, 0.0, 0.72));
+        col = mix(col, uHaze, smoothstep(0.05, -0.10, d.y));
+        col += (fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453) - 0.5) * 0.0035;
+        gl_FragColor = vec4(col, 1.0);
+      }`
+  })
+);
+sky.frustumCulled = false;
+scene.add(sky);
+
+/* ======================================================================
+   模块装配
+   ====================================================================== */
+const report = { modules: [] };
+function runModule(name, fn) {
+  const t0 = performance.now();
+  try {
+    fn();
+    report.modules.push({ name, ok: true, ms: Math.round(performance.now() - t0) });
+  } catch (err) {
+    report.modules.push({ name, ok: false, error: String(err && err.message || err) });
+    console.error('[ERROR] - module ' + name + ' failed: ' + (err && err.stack || err));
+  }
+}
+
+/* ======================================================================
+   太阳雨：雨幕 + 金色闪光 + 涟漪 + 落水珠
+   ====================================================================== */
+const rainUniforms = {
+  uTime: sharedTimeUniform,
+  uColor: { value: new THREE.Color(PAL.rain) },
+  uGold:  { value: new THREE.Color(PAL.goldFlash) },
+  uHeight:{ value: 15.0 },
+  uSlant: { value: 0.22 },
+  uSpeed: { value: 8.4 },
+  uSize:  { value: 0.021 },
+  uIntens:{ value: 1.0 },
+};
+const RAIN_LINES = 1700;
+const RAIN_DROPS = 900;
+const rainGeo = new THREE.BufferGeometry();
+{
+  const n = RAIN_LINES * 2;
+  const pos = new Float32Array(n * 3), seedArr = new Float32Array(n), tailArr = new Float32Array(n);
+  for (let i = 0; i < RAIN_LINES; i++) {
+    const x = rndRange(-10.5, 10.5), y = rndRange(0, 15), z = rndRange(-10.5, 10.5), s = rnd();
+    for (let k = 0; k < 2; k++) {
+      const j = i * 2 + k;
+      pos[j * 3] = x; pos[j * 3 + 1] = y; pos[j * 3 + 2] = z;
+      seedArr[j] = s; tailArr[j] = k;
+    }
+  }
+  rainGeo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  rainGeo.setAttribute('aSeed', new THREE.BufferAttribute(seedArr, 1));
+  rainGeo.setAttribute('aTail', new THREE.BufferAttribute(tailArr, 1));
+}
+const rain = new THREE.LineSegments(rainGeo, new THREE.ShaderMaterial({
+  uniforms: rainUniforms, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+  vertexShader: `
+    uniform float uTime, uHeight, uSpeed, uSlant;
+    attribute float aSeed; attribute float aTail;
+    varying float vGlow; varying float vFade; varying float vTail;
+    void main(){
+      float fall = mod(position.y - uTime * (uSpeed * (0.74 + aSeed * 0.52)), uHeight);
+      float streak = 0.20 + aSeed * 0.34;
+      float x = position.x + (uHeight - fall) * uSlant;
+      float z = position.z + (uHeight - fall) * uSlant * 0.42;
+      vec3 p = vec3(x, fall + 0.24 - aTail * streak, z);
+      vec4 mv = modelViewMatrix * vec4(p, 1.0);
+      vGlow = fract(aSeed * 7.31);
+      vTail = aTail;
+      vFade = smoothstep(0.0, 1.6, fall) * smoothstep(uHeight, uHeight - 2.6, fall);
+      gl_Position = projectionMatrix * mv;
+    }`,
+  fragmentShader: `
+    uniform vec3 uColor; uniform vec3 uGold; uniform float uIntens; uniform float uTime;
+    varying float vGlow; varying float vFade; varying float vTail;
+    void main(){
+      float hot = step(0.60, vGlow);
+      float tw = 0.55 + 0.45 * sin(uTime * 5.2 + vGlow * 40.0);
+      vec3 col = mix(uColor, uGold, hot * 0.88);
+      float a = vFade * (0.055 + hot * 0.22 + tw * 0.08) * uIntens * (1.0 - vTail * 0.72);
+      gl_FragColor = vec4(col, a);
+    }`
+}));
+rain.frustumCulled = false;
+rain.renderOrder = 12;
+root.add(rain);
+
+/* 雨幕中闪烁的暖金珠光点（与雨线共用同一组运动参数） */
+const rainDropGeo = new THREE.BufferGeometry();
+{
+  const n = RAIN_DROPS;
+  const pos = new Float32Array(n * 3), seedArr = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    pos[i * 3]     = rndRange(-10.0, 10.0);
+    pos[i * 3 + 1] = rndRange(0, 15);
+    pos[i * 3 + 2] = rndRange(-10.0, 10.0);
+    seedArr[i] = rnd();
+  }
+  rainDropGeo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  rainDropGeo.setAttribute('aSeed', new THREE.BufferAttribute(seedArr, 1));
+}
+const rainDrops = new THREE.Points(rainDropGeo, new THREE.ShaderMaterial({
+  uniforms: rainUniforms, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+  vertexShader: `
+    uniform float uTime, uHeight, uSpeed, uSize, uSlant;
+    attribute float aSeed;
+    varying float vGlow; varying float vFade;
+    void main(){
+      float fall = mod(position.y - uTime * (uSpeed * (0.74 + aSeed * 0.52)), uHeight);
+      float x = position.x + (uHeight - fall) * uSlant;
+      float z = position.z + (uHeight - fall) * uSlant * 0.42;
+      vec4 mv = modelViewMatrix * vec4(x, fall + 0.24, z, 1.0);
+      gl_PointSize = uSize * (0.8 + aSeed * 1.2) * (300.0 / max(-mv.z, 1.0));
+      vGlow = fract(aSeed * 5.17);
+      vFade = smoothstep(0.0, 1.6, fall) * smoothstep(uHeight, uHeight - 2.6, fall);
+      gl_Position = projectionMatrix * mv;
+    }`,
+  fragmentShader: `
+    uniform vec3 uColor; uniform vec3 uGold; uniform float uIntens; uniform float uTime;
+    varying float vGlow; varying float vFade;
+    void main(){
+      vec2 c = gl_PointCoord - 0.5;
+      float m = 1.0 - smoothstep(0.0, 0.5, length(c));
+      if (m <= 0.001) discard;
+      float hot = step(0.62, vGlow);
+      float tw = 0.5 + 0.5 * sin(uTime * 6.4 + vGlow * 44.0);
+      vec3 col = mix(uColor, uGold, hot * 0.92);
+      float a = m * vFade * (0.05 + hot * 0.20 + tw * 0.09) * uIntens;
+      gl_FragColor = vec4(col, a);
+    }`
+}));
+rainDrops.frustumCulled = false;
+rainDrops.renderOrder = 12;
+root.add(rainDrops);
+
+/* 涟漪池 */
+const RIPPLE_MAX = 150;
+const rippleUniforms = {
+  uTime: sharedTimeUniform,
+  uColor: { value: new THREE.Color(0xf6fbf6) },
+  uGold:  { value: new THREE.Color(PAL.goldFlash) },
+};
+const rippleGeo = new THREE.BufferGeometry();
+const ripPos = new Float32Array(RIPPLE_MAX * 3);
+const ripSeed = new Float32Array(RIPPLE_MAX);
+const ripAge = new Float32Array(RIPPLE_MAX);
+const ripLife = new Float32Array(RIPPLE_MAX);
+const ripSize = new Float32Array(RIPPLE_MAX);
+for (let i = 0; i < RIPPLE_MAX; i++) { ripLife[i] = -1; ripAge[i] = 0; }
+rippleGeo.setAttribute('position', new THREE.BufferAttribute(ripPos, 3));
+rippleGeo.setAttribute('aSeed', new THREE.BufferAttribute(ripSeed, 1));
+rippleGeo.setAttribute('aAge', new THREE.BufferAttribute(ripAge, 1));
+rippleGeo.setAttribute('aLife', new THREE.BufferAttribute(ripLife, 1));
+rippleGeo.setAttribute('aSize', new THREE.BufferAttribute(ripSize, 1));
+const ripples = new THREE.Points(rippleGeo, new THREE.ShaderMaterial({
+  uniforms: rippleUniforms, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+  vertexShader: `
+    attribute float aSeed; attribute float aAge; attribute float aLife; attribute float aSize;
+    varying float vR; varying float vSeed; varying float vAlive;
+    void main(){
+      float k = aLife > 0.0 ? clamp(aAge / aLife, 0.0, 1.0) : 0.0;
+      vR = k; vSeed = aSeed; vAlive = aLife > 0.0 ? 1.0 : 0.0;
+      vec4 mv = modelViewMatrix * vec4(position, 1.0);
+      gl_PointSize = aSize * (1.0 + k * 11.0) * (300.0 / max(-mv.z, 1.0));
+      gl_Position = projectionMatrix * mv;
+    }`,
+  fragmentShader: `
+    uniform vec3 uColor; uniform vec3 uGold; uniform float uTime;
+    varying float vR; varying float vSeed; varying float vAlive;
+    void main(){
+      if (vAlive < 0.5) discard;
+      vec2 c = gl_PointCoord - 0.5;
+      float d = length(c) * 2.0;
+      float ring = 0.0;
+      ring += exp(-pow((d - vR) * 9.0, 2.0)) * (1.0 - vR);
+      ring += exp(-pow((d - vR * 0.58) * 11.0, 2.0)) * (1.0 - vR) * 0.65;
+      ring += exp(-pow((d - vR * 0.30) * 13.0, 2.0)) * (1.0 - vR) * 0.4;
+      float a = ring * (1.0 - vR) * 0.75;
+      if (a < 0.004) discard;
+      vec3 col = mix(uColor, uGold, step(0.86, vSeed));
+      gl_FragColor = vec4(col, a);
+    }`
+}));
+ripples.frustumCulled = false;
+ripples.renderOrder = 11;
+root.add(ripples);
+
+let rippleCursor = 0;
+function spawnRipple(x, y, z, size, life) {
+  const i = rippleCursor = (rippleCursor + 1) % RIPPLE_MAX;
+  ripPos[i * 3] = x; ripPos[i * 3 + 1] = y; ripPos[i * 3 + 2] = z;
+  ripSeed[i] = rnd(); ripAge[i] = 0; ripLife[i] = life || 1.5; ripSize[i] = size || 0.10;
+  rippleGeo.attributes.position.needsUpdate = true;
+  rippleGeo.attributes.aSeed.needsUpdate = true;
+  rippleGeo.attributes.aAge.needsUpdate = true;
+  rippleGeo.attributes.aLife.needsUpdate = true;
+  rippleGeo.attributes.aSize.needsUpdate = true;
+}
+ctx.spawnRipple = spawnRipple;
+
+/* 离散落水珠（船舷 / 灯罩 / 伞沿） */
+const DROP_MAX = 90;
+const dropGeo = new THREE.BufferGeometry();
+const dPos = new Float32Array(DROP_MAX * 3), dSeed = new Float32Array(DROP_MAX);
+const dAge = new Float32Array(DROP_MAX), dLife = new Float32Array(DROP_MAX);
+for (let i = 0; i < DROP_MAX; i++) dLife[i] = -1;
+dropGeo.setAttribute('position', new THREE.BufferAttribute(dPos, 3));
+dropGeo.setAttribute('aSeed', new THREE.BufferAttribute(dSeed, 1));
+dropGeo.setAttribute('aAge', new THREE.BufferAttribute(dAge, 1));
+dropGeo.setAttribute('aLife', new THREE.BufferAttribute(dLife, 1));
+const drops = new THREE.Points(dropGeo, new THREE.ShaderMaterial({
+  uniforms: { uColor: { value: new THREE.Color(0xdff2f4) }, uGold: { value: new THREE.Color(PAL.goldFlash) } },
+  transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+  vertexShader: `attribute float aSeed; attribute float aAge; attribute float aLife;
+    varying float vK; varying float vSeed; varying float vAlive;
+    void main(){ float k = aLife > 0.0 ? clamp(aAge / aLife, 0.0, 1.0) : 0.0;
+      vK = k; vSeed = aSeed; vAlive = aLife > 0.0 ? 1.0 : 0.0;
+      vec4 mv = modelViewMatrix * vec4(position, 1.0);
+      gl_PointSize = (2.2 + aSeed * 2.0) * (240.0 / max(-mv.z, 1.0));
+      gl_Position = projectionMatrix * mv; }`,
+  fragmentShader: `uniform vec3 uColor; uniform vec3 uGold; varying float vK; varying float vSeed; varying float vAlive;
+    void main(){ if (vAlive < 0.5) discard;
+      vec2 c = gl_PointCoord - 0.5; float d = length(c) * 2.0;
+      float m = (1.0 - smoothstep(0.25, 1.0, d)) * (1.0 - vK * 0.6);
+      if (m < 0.01) discard;
+      gl_FragColor = vec4(mix(uColor, uGold, step(0.8, vSeed)), m * 0.85); }`
+}));
+drops.frustumCulled = false;
+root.add(drops);
+let dropCursor = 0;
+function spawnDrop(x, y, z, fall, life) {
+  const i = dropCursor = (dropCursor + 1) % DROP_MAX;
+  dPos[i * 3] = x; dPos[i * 3 + 1] = y; dPos[i * 3 + 2] = z;
+  dSeed[i] = rnd(); dAge[i] = 0; dLife[i] = life || 0.7;
+  dropGeo.attributes.position.needsUpdate = true;
+  dropGeo.attributes.aSeed.needsUpdate = true;
+  dropGeo.attributes.aAge.needsUpdate = true;
+  dropGeo.attributes.aLife.needsUpdate = true;
+  dropGeo.userData = dropGeo.userData || {};
+  dropGeo.userData.fall = dropGeo.userData.fall || [];
+  dropGeo.userData.fall[i] = fall === undefined ? -2.2 : fall;
+}
+ctx.spawnDrop = spawnDrop;
+
+function updateDrops(t, dt) {
+  const fall = (dropGeo.userData && dropGeo.userData.fall) || [];
+  let dirty = false;
+  for (let i = 0; i < DROP_MAX; i++) {
+    if (dLife[i] <= 0) continue;
+    dAge[i] += dt;
+    if (dAge[i] >= dLife[i]) { dLife[i] = -1; dirty = true; continue; }
+    dPos[i * 3 + 1] += (fall[i] !== undefined ? fall[i] : -2.2) * dt * (0.4 + 1.6 * (dAge[i] / dLife[i]));
+    dirty = true;
+  }
+  if (dirty) {
+    dropGeo.attributes.position.needsUpdate = true;
+    dropGeo.attributes.aAge.needsUpdate = true;
+    dropGeo.attributes.aLife.needsUpdate = true;
+  }
+}
+
+/* ======================================================================
+   模块装配（在雨幕/涟漪/落水珠/反射画布就绪后执行）
+   ====================================================================== */
+/* 装配顺序：底座 -> 水面(提供 waterHeight/倒影基底) -> 堤岸道具(灯柱/系船柱)
+   -> 船只(依赖水面与系船柱) -> 建筑(依赖堤岸材质与水面) -> 天空生命(依赖以上全部) */
+runModule('base',       () => buildBase(ctx));
+runModule('water',      () => buildWater(ctx));
+runModule('quay_props', () => buildQuayProps(ctx));
+runModule('boats',      () => buildBoats(ctx));
+runModule('buildings',  () => buildBuildings(ctx));
+runModule('sky_life',   () => buildSkyLife(ctx));
+
+/* ======================================================================
+   云影驱动的明暗变化
+   ====================================================================== */
+let rainIntensity = 1.0;
+let nextWeather = 6.0;
+
+/* ======================================================================
+   渲染循环
+   ====================================================================== */
+const clock = new THREE.Clock();
+let elapsed = 0;
+let frameCount = 0;
+
+function updateCameraGroups() {
+  const dist = camera.position.distanceTo(controls.target);
+  const detail = THREE.MathUtils.clamp((26 - dist) / 14, 0, 1);
+  for (const o of interiorList) o.visible = detail > 0.18;
+  for (const o of volumeList)   o.visible = detail > 0.30;
+  for (const o of lodList) o.fn(o.obj, detail, dist);
+}
+
+function frame() {
+  const dt = Math.min(clock.getDelta(), 0.05);
+  elapsed += dt;
+  sharedTimeUniform.value = elapsed;
+
+  /* 云层驱动的地面明暗与光柱强弱 */
+  const cloud = 0.5 + 0.5 * Math.sin(elapsed * 0.083) * Math.sin(elapsed * 0.031 + 1.7);
+  sharedLightMod.value = 0.86 + cloud * 0.24;
+  sun.intensity = 1.42 + cloud * 0.50;
+  hemi.intensity = 1.22 + cloud * 0.26;
+  goldKey.intensity = 0.95 + cloud * 1.25;
+
+  /* 太阳雨强度缓慢起伏，偶发转弱（为彩虹留出窗口） */
+  if (elapsed > nextWeather) {
+    nextWeather = elapsed + rndRange(24, 52);
+    rainIntensity = rnd() < 0.35 ? rndRange(0.18, 0.45) : 1.0;
+  }
+  rainIntensity += (rainUniforms.uIntens.value - rainIntensity) * Math.min(1, dt * 0.9);
+  rainUniforms.uIntens.value = rainIntensity;
+  ctx.rainIntensity = rainIntensity;
+
+  for (const m of motionList) m.fn(m.obj, elapsed, dt);
+  for (const fn of breakerList) fn(elapsed, dt);
+  paintReflections(elapsed);
+  for (const fn of emitterList) fn(elapsed, dt);
+  updateDrops(elapsed, dt);
+  updateCameraGroups();
+
+  controls.update();
+  renderer.render(scene, camera);
+
+  frameCount++;
+  if (frameCount === 3) {
+    const boot = document.getElementById('boot');
+    if (boot && boot.parentNode) boot.parentNode.removeChild(boot);
+    window.__sceneReady = true;
+    console.log('[INFO] - scene ready: ' + JSON.stringify(window.__diag()));
+  }
+  requestAnimationFrame(frame);
+}
+
+/* ======================================================================
+   自适应
+   ====================================================================== */
+function fitToViewport() {
+  const w = window.innerWidth, h = window.innerHeight;
+  camera.aspect = w / h;
+  const wide = w / h > 1.5;
+  camera.fov = wide ? 31 : 38;
+  camera.updateProjectionMatrix();
+  renderer.setSize(w, h);
+}
+window.addEventListener('resize', fitToViewport);
+fitToViewport();
+
+/* 入场：轻微自动旋转，交互后停止 */
+controls.autoRotate = true;
+controls.autoRotateSpeed = 0.28;
+renderer.domElement.addEventListener('pointerdown', () => { controls.autoRotate = false; });
+renderer.domElement.addEventListener('wheel', () => { controls.autoRotate = false; }, { passive: true });
+
+window.__diag = function () {
+  return {
+    modules: report.modules,
+    calls: renderer.info.render.calls,
+    triangles: renderer.info.render.triangles,
+    geometries: renderer.info.memory.geometries,
+    textures: renderer.info.memory.textures,
+    programs: renderer.info.programs ? renderer.info.programs.length : 0,
+    errors: report.modules.filter(m => !m.ok),
+  };
+};
+
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
